@@ -3,6 +3,8 @@
   const HOLD_MS = 300; // shorter presses stay normal clicks
   const RATE = 2;
   const MOVE_PX = 10; // moving further than this before the hold kicks in cancels it
+  const PLAYER_DEPTH = 3; // X's full-size overlays sit within this many ancestors of the <video>
+  const COVER_RATIO = 0.9; // an overlay this large counts as the video itself
 
   let press = null; // { video, x, y, timer, prevRate, active }
   let swallow = false;
@@ -13,10 +15,31 @@
     'background:rgba(0,0,0,.65);color:#fff;font:700 13px/18px -apple-system,BlinkMacSystemFont,sans-serif;' +
     'transform:translateX(-50%);opacity:0;transition:opacity 150ms cubic-bezier(0.215,0.61,0.355,1);';
 
-  function videoAt(target) {
-    if (!(target instanceof Element) || target.closest('button, [role="slider"], input')) return null;
-    const v = target.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]')?.querySelector('video');
-    return v && !v.paused ? v : null;
+  const covers = (el, video) => {
+    const a = el.getBoundingClientRect();
+    const v = video.getBoundingClientRect();
+    return a.width * a.height >= COVER_RATIO * v.width * v.height;
+  };
+
+  function inPlayer(el, video) {
+    let box = video;
+    for (let i = 0; i < PLAYER_DEPTH && box; i++) {
+      box = box.parentElement;
+      if (box?.contains(el)) return true;
+    }
+    return false;
+  }
+
+  // X's players carry no stable markers, so find the video under the pointer. Full-size
+  // overlays inside the player (the timeline's "View media" button, the media viewer's pan
+  // layer) count as the video; small player controls keep their clicks, and anything from
+  // outside the player (this extension's card, menus, dialogs) is left alone.
+  function videoAt(e) {
+    const { target } = e;
+    if (!(target instanceof Element)) return null;
+    const v = document.elementsFromPoint(e.clientX, e.clientY).find((el) => el instanceof HTMLVideoElement);
+    if (!v || v.paused) return null;
+    return target === v || (covers(target, v) && inPlayer(target, v)) ? v : null;
   }
 
   function activate() {
@@ -45,7 +68,7 @@
 
   addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || e.pointerType === 'touch' || document.documentElement.dataset.hovercraft === 'off') return;
-    const video = videoAt(e.target);
+    const video = videoAt(e);
     if (!video) return;
     release();
     press = { video, x: e.clientX, y: e.clientY, timer: setTimeout(activate, HOLD_MS), active: false };
