@@ -260,30 +260,32 @@
 
   // ---- Hide X's native card ----
 
-  // X's hover card is a Base UI popover; tooltips and menus share its markup, so recognize
-  // it by the React component that owns it, which carries the hovered screenName. Popovers
-  // nested inside that trigger (e.g. the verified badge) reach it only through DOM elements.
+  // X's hover card is a Base UI popover; tooltips and menus share its markup, and the card
+  // has several owners (one user, or a face-pile in notifications). What only the card has is
+  // a Following and a Followers link for the same handle.
   function isNativeCard(el) {
-    for (let f = fiberOf(el)?.return, i = 0; f && i < 40; f = f.return, i++) {
-      if (typeof f.type === 'string') return false;
-      const p = f.memoizedProps;
-      if (p && typeof p.screenName === 'string' && 'canHover' in p) return true;
-    }
-    return false;
+    const following = el.querySelector('a[href$="/following"]')?.getAttribute('href');
+    const handle = following?.match(/^\/(\w{1,15})\/following$/)?.[1];
+    return !!handle &&
+      !!el.querySelector(`a[href="/${handle}/followers"], a[href="/${handle}/verified_followers"]`);
   }
 
-  // Portals mount on <body>; their direct child is the positioned popup wrapper.
-  function tagNativeCards(node) {
-    const found = node.matches('[data-base-ui-portal]') ? node.children
-      : node.parentElement?.matches('[data-base-ui-portal]') ? [node] : [];
-    for (const el of found) {
-      if (!el.hasAttribute('data-hovercraft-native') && isNativeCard(el)) el.setAttribute('data-hovercraft-native', '');
+  // Portals mount on <body>; their children are the positioned popups. X inserts the card
+  // fully rendered, so it's hidden before it paints; elements added to a popup later are
+  // checked too, in case X ever shows the card before its data.
+  function tagNativeCard(node) {
+    const portal = node.closest('[data-base-ui-portal]');
+    if (!portal) return;
+    for (const popup of portal.children) {
+      if (!popup.hasAttribute('data-hovercraft-native') && isNativeCard(popup)) {
+        popup.setAttribute('data-hovercraft-native', '');
+      }
     }
   }
 
   // Mutation callbacks run before the next paint, so the native card never flashes.
   new MutationObserver((records) => {
-    for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1) tagNativeCards(n);
+    for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1) tagNativeCard(n);
   }).observe(document, { childList: true, subtree: true });
 
   // ---- Card UI ----
