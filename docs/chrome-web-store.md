@@ -19,7 +19,7 @@ Hovercraft replaces X's profile hover card with one that keeps up with you.
 • Glides from profile to profile instead of closing and reopening, so you can sweep across a row of avatars
 • Uses data X already loaded, so there's no network wait
 
-The card shows the avatar, a Follow button, name and verified badge, "Follows you", bio, follower counts and "Followed by…". It matches X's Light, Dim and Lights out themes.
+The card shows the avatar, a Follow button, name and verified badge, "Follows you", bio, follower counts and "Followed by…". It matches X's light and dark themes.
 
 Open source: https://github.com/nchudleigh/hovercraft
 
