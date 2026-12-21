@@ -21,7 +21,13 @@
   const overrides = new Map(); // user id -> { iFollow, muting, blocking }
   const fetched = new Map(); // handle -> full user, for profiles the page only had stubs for
   const inflight = new Map(); // handle -> Promise<full user | null>
-  const followedBy = new Map(); // user id -> { users, total }
+  const followedBy = new Map(); // user id or lowercase handle -> { users, total }
+
+  // Rebuilt X serves REST and GraphQL from api.x.com; classic X uses same-origin /i/api.
+  const API = location.hostname.endsWith('twitter.com') ? 'https://api.twitter.com' : 'https://api.x.com';
+  const CARD_QUERY = /^\/(?:i\/api\/)?graphql\/[^/]+\/userHoverCardBodyQuery$/;
+  let cardQueryUrl = null; // X's own card query, replayed with another screen name
+  let apiBase = null; // detected API origin for follow/mute/block
 
   const apiHeaders = () => ({
     authorization: auth.authorization,
@@ -30,33 +36,68 @@
     'x-twitter-active-user': 'yes',
   });
 
+  // X's hidden native card still requests "followers you know"; reuse the response, no extra request.
+  // X asks by user_id in some places and by screen_name in others.
+  function sawFollowedBy(url, text) {
+    const key = url.searchParams.get('user_id') || url.searchParams.get('screen_name')?.toLowerCase();
+    if (!key) return;
+    try {
+      const data = JSON.parse(text);
+      followedBy.set(key, { users: data.users || [], total: data.total_count || 0 });
+    } catch { return; }
+    const u = state.user;
+    if (!state.visible || !u || (u.id !== key && u.screenName.toLowerCase() !== key)) return;
+    render();
+    if (state.anchor?.isConnected) place(state.anchor, true);
+  }
+
   const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
     if (name.toLowerCase() === 'authorization') auth.authorization = value;
     return origSetHeader.apply(this, arguments);
   };
 
-  // X's hidden native card still requests "followers you know"; reuse the response, no extra request.
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
     if (String(url).includes('/friends/following/list.json')) {
-      const id = new URL(url, location.origin).searchParams.get('user_id');
-      this.addEventListener('load', () => {
-        try {
-          const data = JSON.parse(this.responseText);
-          followedBy.set(id, { users: data.users || [], total: data.total_count || 0 });
-          if (state.visible && state.user?.id === id) { render(); place(state.anchor, true); }
-        } catch {}
-      });
+      const parsed = new URL(url, location.origin);
+      this.addEventListener('load', () => sawFollowedBy(parsed, this.responseText));
     }
     return origOpen.apply(this, arguments);
   };
+
+  // Rebuilt X uses fetch for API calls. Only observes; X's requests and responses pass through untouched.
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function (input, init) {
+      const p = origFetch.apply(this, arguments);
+      try {
+        const url = new URL(input instanceof Request ? input.url : input, location.href);
+        const isApiOrigin = url.origin === API;
+        const isSameOriginApi = url.origin === location.origin && url.pathname.startsWith('/i/api/');
+        if (isApiOrigin || isSameOriginApi) {
+          if (isApiOrigin) apiBase = API;
+          const headers = init?.headers || (input instanceof Request ? input.headers : undefined);
+          if (headers) {
+            const a = new Headers(headers).get('authorization');
+            if (a) auth.authorization = a;
+          }
+          if (CARD_QUERY.test(url.pathname)) cardQueryUrl = url.href;
+          if (url.pathname.endsWith('/friends/following/list.json')) {
+            p.then((res) => res.clone().text()).then((text) => sawFollowedBy(url, text), () => {});
+          }
+        }
+      } catch {}
+      return p;
+    };
+  }
 
   const fiberOf = (el) => {
     const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
     return key && el[key];
   };
 
+  // Classic X keeps data in a Redux store; rebuilt X uses a Relay store in React context.
   let store = null;
   function findStore(el) {
     if (store) return store;
@@ -67,36 +108,114 @@
     return null;
   }
 
-  // Accepts both the flat REST shape and the GraphQL { core, legacy } shape.
+  let relay = null;
+  const relayListeners = new Set();
+  const relayIds = new Map(); // handle -> Relay user record id
+  const relayMisses = new Set(); // handles not in the store since its last update
+  let relayQueued = false;
+
+  function watchRelay(relayStore) {
+    const notify = relayStore?.notify;
+    if (typeof notify !== 'function' || relayStore.__hovercraftWatched) return;
+    relayStore.__hovercraftWatched = true;
+    relayStore.notify = function () {
+      relayMisses.clear();
+      if (!relayQueued) {
+        relayQueued = true;
+        queueMicrotask(() => {
+          relayQueued = false;
+          for (const fn of relayListeners) { try { fn(); } catch {} }
+        });
+      }
+      return notify.apply(this, arguments);
+    };
+  }
+
+  function findRelay(el) {
+    if (relay) return relay;
+    for (let f = fiberOf(el); f; f = f.return) {
+      const p = f.memoizedProps;
+      const env = [p?.environment, p?.value?.environment, p?.value].find((v) => typeof v?.getStore === 'function');
+      if (env) {
+        watchRelay(env.getStore());
+        return (relay = env);
+      }
+    }
+    return null;
+  }
+
+  const restBase = () => apiBase || (relay || document.documentElement.dataset.theme ? API : '/i/api');
+
+  const USER_FIELDS = new Set([
+    'rest_id', 'core', 'avatar', 'profile_image_shape', 'profile_bio',
+    'relationship_counts', 'relationship_perspectives', 'verification',
+    'dm_permissions', 'is_blue_verified', 'legacy',
+  ]);
+  function readRecord(src, rec, depth = 0) {
+    if (!rec || depth > 4) return rec;
+    const out = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (k.startsWith('__') || k.startsWith('$') || (depth === 0 && !USER_FIELDS.has(k))) continue;
+      if (v?.__ref) out[k] = readRecord(src, src.get(v.__ref), depth + 1);
+      else if (v?.__refs) out[k] = v.__refs.map((id) => readRecord(src, src.get(id), depth + 1));
+      else out[k] = v;
+    }
+    return out;
+  }
+
+  // Relay ids user sub-records as "client:<user record id>:core".
+  const CORE_ID = /^client:(.+):core$/;
+  function fromRelay(link, handle) {
+    try {
+      const src = findRelay(link)?.getStore()?.getSource();
+      if (!src) return null;
+      const known = src.get(relayIds.get(handle));
+      if (known) return readRecord(src, known);
+      if (relayMisses.has(handle)) return null;
+      for (const id of src.getRecordIDs()) {
+        if (!id.endsWith(':core') || src.get(id)?.screen_name?.toLowerCase() !== handle) continue;
+        const user = src.get(id.match(CORE_ID)?.[1]);
+        if (user?.__typename !== 'User') continue;
+        relayIds.set(handle, user.__id);
+        return readRecord(src, user);
+      }
+      relayMisses.add(handle);
+    } catch {}
+    return null;
+  }
+
+  // Accepts rebuilt X Relay/GraphQL, classic GraphQL { core, legacy }, and flat REST shapes.
   function normalize(u) {
     const l = u.legacy || u;
     const screenName = u.core?.screen_name || l.screen_name;
     if (typeof screenName !== 'string') return null;
     const id = u.rest_id || l.id_str || u.id_str;
+    const rp = u.relationship_perspectives || {};
     const o = overrides.get(id) || {};
+    const avatar = u.avatar?.image_url || l.profile_image_url_https || '';
     return {
       id,
       screenName,
       name: u.core?.name || l.name || screenName,
-      avatar: (u.avatar?.image_url || l.profile_image_url_https || '').replace('_normal.', '_200x200.'),
-      avatarSmall: u.avatar?.image_url || l.profile_image_url_https || '',
+      avatar: avatar.replace('_normal.', '_200x200.'),
+      avatarSmall: avatar,
       square: (u.profile_image_shape || l.profile_image_shape) === 'Square',
-      bio: l.description || '',
-      bioUrls: l.entities?.description?.urls || [],
-      followers: l.followers_count ?? 0,
-      following: l.friends_count ?? 0,
-      blue: !!(u.is_blue_verified ?? l.is_blue_verified),
+      bio: u.profile_bio?.description ?? l.description ?? '',
+      bioUrls: u.profile_bio?.entities?.description?.urls || l.entities?.description?.urls || [],
+      followers: u.relationship_counts?.followers ?? l.followers_count ?? 0,
+      following: u.relationship_counts?.following ?? l.friends_count ?? 0,
+      blue: !!(u.verification?.is_blue_verified ?? u.is_blue_verified ?? l.is_blue_verified),
       verifiedType: u.verification?.verified_type || l.verified_type,
-      iFollow: o.iFollow ?? !!(u.relationship_perspectives?.following ?? l.following),
-      muting: o.muting ?? !!(u.relationship_perspectives?.muting ?? l.muting),
-      blocking: o.blocking ?? !!(u.relationship_perspectives?.blocking ?? l.blocking),
-      followsMe: !!(u.relationship_perspectives?.followed_by ?? l.followed_by),
+      iFollow: o.iFollow ?? !!(rp.following ?? l.following),
+      muting: o.muting ?? !!(rp.muting ?? l.muting),
+      blocking: o.blocking ?? !!(rp.blocking ?? l.blocking),
+      followsMe: !!(rp.followed_by ?? l.followed_by),
       canDM: u.dm_permissions?.can_dm ?? l.can_dm,
     };
   }
 
   // Mentions and face-piles carry stub users with no avatar or counts.
-  const isFull = (u) => (u.legacy || u).followers_count != null;
+  const isFull = (u) => !!u && (u.relationship_counts?.followers != null || (u.legacy || u).followers_count != null);
 
   function matchUser(obj, handle, depth, full) {
     if (!obj || typeof obj !== 'object' || depth > 2 || obj.$$typeof || obj instanceof Node) return null;
@@ -128,7 +247,9 @@
   }
 
   function fullUser(link, handle) {
-    const hit = fromFibers(link, handle, true) || fetched.get(handle) || fromStore(link, handle);
+    const relayHit = fromRelay(link, handle);
+    if (relayHit && isFull(relayHit)) return relayHit;
+    const hit = fetched.get(handle) || fromFibers(link, handle, true) || fromStore(link, handle);
     return hit && isFull(hit) ? hit : null;
   }
 
@@ -136,40 +257,215 @@
   function lookup(link, handle) {
     const full = fullUser(link, handle);
     if (full) return normalize(full);
-    const stub = fromFibers(link, handle, false) || fromStore(link, handle);
-    return { ...(stub ? normalize(stub) : normalize({ screen_name: handle })), loading: true };
+    const stub = fromRelay(link, handle) || fromFibers(link, handle, false) || fromStore(link, handle);
+    return { ...(stub ? normalize(stub) : normalize({ core: { screen_name: handle } })), loading: true };
   }
 
-  // Race our own request against X's store, which the hidden native card fills.
+  // X's card query (captured on an earlier hover) with the screen name swapped.
+  function cardQuery(handle) {
+    if (!cardQueryUrl) return null;
+    const url = new URL(cardQueryUrl);
+    try {
+      const vars = JSON.parse(url.searchParams.get('variables'));
+      vars.screenName = handle;
+      url.searchParams.set('variables', JSON.stringify(vars));
+    } catch {
+      return null;
+    }
+    return url;
+  }
+
+  // Race our own request against X's store (Relay or Redux), which the hidden native card fills.
   function loadFull(link, handle) {
     if (inflight.has(handle)) return inflight.get(handle);
     const p = new Promise((resolve) => {
       let unsub = () => {};
       const done = (u) => {
         unsub();
+        relayListeners.delete(checkRelay);
         clearTimeout(timer);
-        inflight.delete(handle);
+        if (inflight.get(handle) === p) inflight.delete(handle);
         if (u) fetched.set(handle, u);
         resolve(u);
       };
       const timer = setTimeout(() => done(null), FETCH_TIMEOUT_MS);
-      const store = findStore(link);
-      if (store?.subscribe) {
-        unsub = store.subscribe(() => {
+      const checkRelay = () => {
+        const u = fromRelay(link, handle);
+        if (u && isFull(u)) done(u);
+      };
+      relayListeners.add(checkRelay);
+      const redux = findStore(link);
+      if (redux?.subscribe) {
+        unsub = redux.subscribe(() => {
           const u = fromStore(link, handle);
           if (u && isFull(u)) done(u);
         });
       }
-      fetch(`/i/api/1.1/users/show.json?screen_name=${encodeURIComponent(handle)}`, {
-        credentials: 'include',
-        headers: apiHeaders(),
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((u) => u && isFull(u) && done(u))
-        .catch(() => {});
+      if (typeof origFetch !== 'function') return;
+      const gqlUrl = cardQuery(handle);
+      if (gqlUrl && auth.authorization) {
+        origFetch(gqlUrl, {
+          credentials: 'include',
+          headers: { ...apiHeaders(), 'content-type': 'application/json' },
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((j) => {
+            const u = j?.data?.user_result_by_screen_name?.result;
+            if (u && isFull(u) && u.core?.screen_name?.toLowerCase() === handle) done(u);
+          })
+          .catch(() => {});
+        return;
+      }
+      if (!relay) {
+        origFetch(`/i/api/1.1/users/show.json?screen_name=${encodeURIComponent(handle)}`, {
+          credentials: 'include',
+          headers: apiHeaders(),
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((u) => u && isFull(u) && done(u))
+          .catch(() => {});
+      }
     });
     inflight.set(handle, p);
     return p;
+  }
+
+  // Rebuilt X's Grok page ignores ?text=; reuse X's own React context action when present.
+  const isGrokSummary = (v) => typeof v === 'function' && v.length === 2 &&
+    String(v).includes('`@${') && String(v).includes('onWindowOpen');
+
+  function findGrokSummary() {
+    const key = Object.keys(document).find((k) => k.startsWith('__reactContainer$'));
+    const rootFiber = key && document[key].stateNode?.current;
+    const stack = rootFiber ? [rootFiber] : [];
+    while (stack.length) {
+      const fiber = stack.pop();
+      const value = fiber.memoizedProps?.value;
+      if (isGrokSummary(value)) return value;
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
+    }
+    return null;
+  }
+
+  // ---- Hide X's native card ----
+
+  const PROTECTED_OVERLAY = '[role="menu"], [role="menuitem"], [role="dialog"], [aria-modal="true"]';
+  const CLASSIC_HOVERCARD = '[data-testid="HoverCard"], [data-testid="hoverCardParent"]';
+
+  function isProtectedOverlay(el) {
+    return el.matches(PROTECTED_OVERLAY) || !!el.querySelector(PROTECTED_OVERLAY);
+  }
+
+  // Rebuilt X mounts hover cards in Base UI portals alongside tooltips, menus and dialogs.
+  // Only profile hover cards pair a Following and a Followers link for the same handle.
+  function hasProfileStatsLinks(el) {
+    const followings = el.querySelectorAll('a[href$="/following" i]');
+    if (!followings.length) return false;
+    const followers = el.querySelectorAll('a[href$="/followers" i], a[href$="/verified_followers" i]');
+    if (!followers.length) return false;
+    const handles = new Set();
+    for (const a of followings) {
+      const m = a.getAttribute('href')?.match(/^\/(\w{1,15})\/following$/i);
+      if (m) handles.add(m[1].toLowerCase());
+    }
+    if (!handles.size) return false;
+    for (const a of followers) {
+      const m = a.getAttribute('href')?.match(/^\/(\w{1,15})\/(?:verified_)?followers$/i);
+      if (m && handles.has(m[1].toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  function isNativeCardDom(el) {
+    if (!el || isProtectedOverlay(el)) return false;
+    if (el.matches(CLASSIC_HOVERCARD)) return true;
+    return hasProfileStatsLinks(el);
+  }
+
+  // Catches rebuilt X's hover card while it is still loading, before Following/Followers links mount.
+  function isNativeCardFiber(el) {
+    if (!el || isProtectedOverlay(el)) return false;
+    let f = fiberOf(el);
+    for (let i = 0; f && i < 25; i++, f = f.return) {
+      const p = f.memoizedProps;
+      if (p && typeof p.screenName === 'string' && ('canHover' in p || 'hoverCard' in p)) return true;
+      const name = f.type?.displayName || f.type?.name || f.type?.render?.name;
+      if (typeof name === 'string' && /(?:User|Profile)HoverCard/i.test(name)) return true;
+    }
+    return false;
+  }
+
+  function syncCardElement(el, checkFiber) {
+    if (!el || el === host || el.nodeType !== 1) return false;
+    if (isProtectedOverlay(el)) {
+      el.removeAttribute('data-hovercraft-native');
+      return false;
+    }
+    if (isNativeCardDom(el) || (checkFiber && isNativeCardFiber(el))) {
+      el.setAttribute('data-hovercraft-native', '');
+      return true;
+    }
+    if (el.hasAttribute('data-hovercraft-native')) el.removeAttribute('data-hovercraft-native');
+    return false;
+  }
+
+  function syncPortal(portal) {
+    let tagged = false;
+    for (const popup of portal.children) {
+      if (syncCardElement(popup, true)) tagged = true;
+    }
+    return tagged;
+  }
+
+  function syncLayers(layers) {
+    let tagged = false;
+    for (const card of layers.querySelectorAll(CLASSIC_HOVERCARD)) {
+      if (syncCardElement(card, false)) tagged = true;
+    }
+    for (const child of layers.children) {
+      if (child.matches(CLASSIC_HOVERCARD) || child.querySelector(CLASSIC_HOVERCARD)) continue;
+      if (isProtectedOverlay(child) || child.querySelector('[data-testid="DMDrawer"]')) {
+        child.removeAttribute('data-hovercraft-native');
+        continue;
+      }
+      if (hasProfileStatsLinks(child)) {
+        child.setAttribute('data-hovercraft-native', '');
+        tagged = true;
+      } else if (child.hasAttribute('data-hovercraft-native')) {
+        child.removeAttribute('data-hovercraft-native');
+      }
+    }
+    return tagged;
+  }
+
+  function syncAllNativeCards() {
+    for (const portal of document.querySelectorAll('[data-base-ui-portal]')) syncPortal(portal);
+    const layers = document.getElementById('layers');
+    if (layers) syncLayers(layers);
+    for (const card of document.querySelectorAll(CLASSIC_HOVERCARD)) syncCardElement(card, false);
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function hasVisibleNativeCard() {
+    for (const el of document.querySelectorAll(`[data-hovercraft-native], ${CLASSIC_HOVERCARD}`)) {
+      if (!isProtectedOverlay(el) && isElementVisible(el)) return true;
+    }
+    for (const portal of document.querySelectorAll('[data-base-ui-portal]')) {
+      for (const popup of portal.children) {
+        if (!isProtectedOverlay(popup) && (isNativeCardDom(popup) || isNativeCardFiber(popup)) && isElementVisible(popup)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   // ---- Card UI ----
@@ -224,7 +520,8 @@
     .known { grid-area:known; margin-top:12px; display:flex; align-items:center; gap:8px; color:var(--dim); font-size:13px; line-height:16px; }
     .known img { width:20px; height:20px; border-radius:50%; border:2px solid var(--bg); flex:none; }
     .known img + img { margin-left:-10px; }
-    .known .faces { display:flex; flex:none; }
+    /* Own stacking context so the faces' z-index stays below the ⋯ menu. */
+    .known .faces { display:flex; flex:none; isolation:isolate; }
     .sk { background:var(--line); border-radius:6px; animation:pulse 1.2s ease-in-out infinite; }
     .avatar.sk { border-radius:50%; }
     .sk-line { height:12px; margin-top:8px; } .sk-stats + .sk-line { margin-top:16px; }
@@ -258,17 +555,18 @@
   const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
   const count = (n) => (n >= 10000 ? compact.format(n) : n.toLocaleString('en'));
 
+  // Mentions first, so inserted bio links (e.g. youtube.com/@name) aren't touched.
   function bioHtml(u) {
-    let html = esc(u.bio);
+    let html = esc(u.bio).replace(/(^|[^\w])@(\w{1,15})/g, '$1<a href="/$2" data-nav>@$2</a>');
     for (const { url, display_url, expanded_url } of u.bioUrls) {
-      html = html.replace(esc(url), `<a href="${esc(expanded_url)}" target="_blank" rel="noopener">${esc(display_url)}</a>`);
+      html = html.replace(esc(url), () => `<a href="${esc(expanded_url)}" target="_blank" rel="noopener">${esc(display_url)}</a>`);
     }
-    return html.replace(/(^|[^\w])@(\w{1,15})/g, '$1<a href="/$2" data-nav>@$2</a>');
+    return html;
   }
 
   // X's wording: up to three names, or two names "and N others you follow".
   function knownHtml(u) {
-    const k = followedBy.get(u.id);
+    const k = followedBy.get(u.id) || followedBy.get(u.screenName.toLowerCase());
     if (!k?.total) return '';
     const names = k.users.slice(0, 3).map((f) => esc(f.name));
     const text = k.total > 3
@@ -285,7 +583,7 @@
     const btn = u.blocking ? 'Blocked' : u.iFollow ? 'Following' : u.followsMe ? 'Follow back' : 'Follow';
     const at = `@${esc(u.screenName)}`;
     const menu = state.menu ? `<div class="menu">
-      <a href="/i/grok?text=${encodeURIComponent(`@${u.screenName}`)}" data-nav>Profile summary</a>
+      <a href="/i/grok?text=${encodeURIComponent(`@${u.screenName}`)}" data-nav data-grok>Profile summary</a>
       <button data-act="mute">${u.muting ? 'Unmute' : 'Mute'} ${at}</button>
       <button data-act="block" class="danger">${u.blocking ? 'Unblock' : state.confirm === 'block' ? 'Confirm block' : 'Block'} ${at}</button>
     </div>` : '';
@@ -327,6 +625,9 @@
   }
 
   function theme() {
+    const t = document.documentElement.dataset.theme;
+    if (t === 'light') return 'light';
+    if (t) return 'dark';
     const bg = getComputedStyle(document.body).backgroundColor;
     if (bg === 'rgb(255, 255, 255)') return 'light';
     if (bg === 'rgb(1, 12, 18)' || bg === 'rgb(21, 32, 43)') return 'dim'; // new and old Dim
@@ -336,6 +637,54 @@
   // ---- Show / hide ----
 
   const state = { user: null, anchor: null, visible: false, hideTimer: 0, showTimer: 0, pending: null, hiddenAt: -Infinity };
+
+  // Mutation callbacks run before the next paint, so the native card never flashes.
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver((records) => {
+      let touchedNative = false;
+      for (const r of records) {
+        const target = r.target;
+        if (target === document.body || target === document.documentElement || target === document) {
+          for (const n of r.addedNodes) {
+            if (n.nodeType !== 1) continue;
+            if (n.hasAttribute('data-base-ui-portal')) {
+              if (syncPortal(n)) touchedNative = true;
+            } else if (n.id === 'layers') {
+              if (syncLayers(n)) touchedNative = true;
+            } else {
+              for (const p of n.querySelectorAll('[data-base-ui-portal]')) {
+                if (syncPortal(p)) touchedNative = true;
+              }
+              const layers = n.querySelector('#layers');
+              if (layers && syncLayers(layers)) touchedNative = true;
+              for (const c of n.querySelectorAll(CLASSIC_HOVERCARD)) {
+                if (syncCardElement(c, false)) touchedNative = true;
+              }
+            }
+          }
+          continue;
+        }
+        if (target.nodeType !== 1) continue;
+        const portal = target.closest('[data-base-ui-portal]');
+        if (portal) {
+          if (syncPortal(portal)) touchedNative = true;
+          continue;
+        }
+        const layers = target.closest('#layers');
+        if (layers) {
+          if (syncLayers(layers)) touchedNative = true;
+          continue;
+        }
+        for (const n of r.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          if (n.hasAttribute('data-base-ui-portal') && syncPortal(n)) touchedNative = true;
+          else if (n.matches(CLASSIC_HOVERCARD) && syncCardElement(n, false)) touchedNative = true;
+        }
+      }
+      if (touchedNative && state.visible && hasVisibleNativeCard()) hide();
+    }).observe(document, { childList: true, subtree: true });
+  }
+  syncAllNativeCards();
 
   function place(anchor, glide) {
     const a = anchor.getBoundingClientRect();
@@ -348,6 +697,8 @@
   }
 
   function show(link, handle) {
+    syncAllNativeCards();
+    if (hasVisibleNativeCard()) return hide();
     cancelHold(); // never follow someone the hold didn't start on
     const user = lookup(link, handle);
     clearTimeout(state.hideTimer);
@@ -369,8 +720,23 @@
     if (!full && !stub.id) return hide(); // nothing to show
     state.user = full ? normalize(full) : { ...stub, loading: false, partial: true };
     render();
-    place(link, true);
+    if (link.isConnected) place(link, true);
   }
+
+  // Timeline copies of a user can lack bio links; refresh once X's hidden card query fills Relay.
+  relayListeners.add(() => {
+    const user = state.user;
+    if (!state.visible || !user || user.loading || !state.anchor) return;
+    const raw = fromRelay(state.anchor, user.screenName.toLowerCase());
+    if (!raw || !isFull(raw)) return;
+    const next = normalize(raw);
+    const changed = user.partial || Object.keys(next).some((k) => JSON.stringify(next[k]) !== JSON.stringify(user[k]));
+    if (!changed) return;
+    delete user.partial;
+    Object.assign(user, next);
+    render();
+    if (state.anchor.isConnected) place(state.anchor, true);
+  });
 
   function hide() {
     cancelHold();
@@ -381,10 +747,30 @@
     state.anchor = null;
   }
 
+  function isInsideNativePopover(target) {
+    if (target.closest(`[data-hovercraft-native], ${CLASSIC_HOVERCARD}, [role="menu"], [role="tooltip"]`)) {
+      return true;
+    }
+    const portal = target.closest('[data-base-ui-portal]');
+    if (portal) {
+      // Allow hovering profiles inside modal dialogs (e.g. Likes list), block all other portal popovers.
+      return !target.closest('[role="dialog"], [aria-modal="true"]');
+    }
+    const layers = target.closest('#layers');
+    if (layers) {
+      if (target.closest('[role="dialog"], [aria-modal="true"], [data-testid="DMDrawer"]')) return false;
+      let el = target;
+      while (el && el.parentElement !== layers) el = el.parentElement;
+      if (el && (el.hasAttribute('data-hovercraft-native') || hasProfileStatsLinks(el))) return true;
+    }
+    return false;
+  }
+
   function profileLink(target) {
     if (!(target instanceof Element) || target === host) return null;
     // Left sidebar (Profile link, account switcher) is your own account; leave it alone.
-    if (target.closest('header[role="banner"]')) return null;
+    if (target.closest('header[role="banner"]') || target.closest('nav')?.querySelector('a[href="/home"]')) return null;
+    if (isInsideNativePopover(target)) return null;
     const a = target.closest('a[href^="/"]');
     const m = a?.getAttribute('href').match(/^\/(\w{1,15})\/?$/);
     if (!m || RESERVED.has(m[1].toLowerCase())) return null;
@@ -421,7 +807,7 @@
         state.pending = hit.link;
         state.showTimer = setTimeout(() => {
           state.pending = null;
-          show(hit.link, hit.handle);
+          if (!disabled() && hit.link.isConnected) show(hit.link, hit.handle);
         }, FIRST_REVEAL_MS);
       }
       return;
@@ -595,7 +981,12 @@
     const a = e.target.closest('a[data-nav]');
     if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
     e.preventDefault();
+    const screenName = state.user?.screenName;
+    const summarize = a.hasAttribute('data-grok') && screenName && findGrokSummary();
     hide();
+    if (summarize) {
+      try { return summarize(screenName, {}); } catch {}
+    }
     history.pushState({}, '', a.getAttribute('href'));
     dispatchEvent(new PopStateEvent('popstate', { state: {} }));
   });
@@ -617,7 +1008,7 @@
     save();
     render();
     try {
-      const res = await fetch(`/i/api/1.1/${next ? on : off}.json`, {
+      const res = await (origFetch || fetch)(`${restBase()}/1.1/${next ? on : off}.json`, {
         method: 'POST',
         credentials: 'include',
         headers: { ...apiHeaders(), 'content-type': 'application/x-www-form-urlencoded' },
@@ -659,7 +1050,7 @@
     if (reduceMotion) hide();
     else cardEl.animate([{}, { opacity: 0, transform: 'scale(.96)' }], { duration: 150, easing: 'ease-in' })
       .onfinish = () => state.user === shown && hide();
-    const cell = article && (article.closest('[data-testid="cellInnerDiv"]') || article);
+    const cell = article && (article.closest('[data-testid="cellInnerDiv"], li[data-index]') || article);
     let restore = () => {};
     if (head && !reduceMotion) {
       restore = party(article, cell, head);
