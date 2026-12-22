@@ -1,3 +1,9 @@
 /* Hide X's native profile hover card; card.js draws its own.
-   card.js tags the card's popover, since X's tooltips and menus share its markup. */
-html:not([data-hovercraft="off"]) [data-hovercraft-native] { display: none !important; }
+   Classic X uses [data-testid="HoverCard"] (shared with popover menus);
+   rebuilt X uses Base UI portals (shared with tooltips, menus and dialogs). */
+html:not([data-hovercraft="off"]) [data-testid="HoverCard"]:not([role="dialog"]):not([aria-modal="true"]):not(:has([role="menu"], [role="menuitem"], [role="dialog"], [aria-modal="true"])),
+html:not([data-hovercraft="off"]) [data-testid="hoverCardParent"]:not([role="dialog"]):not([aria-modal="true"]):not(:has([role="menu"], [role="menuitem"], [role="dialog"], [aria-modal="true"])),
+html:not([data-hovercraft="off"]) [data-base-ui-portal] > :has(a[href$="/following" i]):has(a[href$="/followers" i], a[href$="/verified_followers" i]):not([role="dialog"]):not([aria-modal="true"]):not(:has([role="menu"], [role="menuitem"], [role="dialog"], [aria-modal="true"])),
+html:not([data-hovercraft="off"]) [data-hovercraft-native]:not([role="dialog"]):not([aria-modal="true"]):not(:has([role="menu"], [role="menuitem"], [role="dialog"], [aria-modal="true"])) {
+  display: none !important;
+}

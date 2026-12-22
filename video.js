@@ -30,16 +30,19 @@
     return false;
   }
 
-  // X's players carry no stable markers, so find the video under the pointer. Full-size
+  // Rebuilt X's players carry no stable markers, so find the video under the pointer. Full-size
   // overlays inside the player (the timeline's "View media" button, the media viewer's pan
   // layer) count as the video; small player controls keep their clicks, and anything from
   // outside the player (this extension's card, menus, dialogs) is left alone.
+  // Fall back to classic X's data-testid video wrappers when overlays sit deeper than PLAYER_DEPTH.
   function videoAt(e) {
     const { target } = e;
     if (!(target instanceof Element)) return null;
     const v = document.elementsFromPoint(e.clientX, e.clientY).find((el) => el instanceof HTMLVideoElement);
-    if (!v || v.paused) return null;
-    return target === v || (covers(target, v) && inPlayer(target, v)) ? v : null;
+    if (v && !v.paused && (target === v || (covers(target, v) && inPlayer(target, v)))) return v;
+    if (target.closest('button, [role="slider"], input')) return null;
+    const classic = target.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]')?.querySelector('video');
+    return classic && !classic.paused ? classic : null;
   }
 
   function activate() {

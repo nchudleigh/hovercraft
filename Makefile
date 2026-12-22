@@ -1,7 +1,10 @@
 -include .env
 export
 
-.PHONY: package clean promo release version
+.PHONY: package clean promo release version test
+
+test:
+	node --test
 
 package: clean
 	mkdir -p dist && zip -r dist/hovercraft.zip manifest.json card.js card.css bridge.js video.js popup.html popup.js icons/*.png sounds/*.mp3 sounds/NOTICE.md LICENSE
